@@ -1,16 +1,20 @@
 import "./style.css";
-import { createBoard, type BoardView, type EditTarget, type SubmitResult } from "./board";
+import { createBoard, type BoardView, type SubmitResult } from "./board";
+import { element } from "./dom";
 import { attachDrag, type DragHandle } from "./drag";
 import { DEFAULT_DRAG_TUNING, DRAG_TUNING_FIELDS, loadDragTuning, parseDragTuning, saveDragTuning, type DragTuning } from "./drag-tuning";
 import { DEFAULT_COLUMN_WIDTH, loadColumnWidth, parseColumnWidth, saveColumnWidth } from "./layout";
+import { createGantt } from "./gantt";
 import { withStatus } from "./frontmatter";
 import { FetchError, isAbortError, SaveError, type FetchErrorKind, type SaveErrorKind } from "./github";
-import { addCommitMessage, commitMessage, deleteCommitMessage, findWritableNames, groupByColumn, newTask, renameCommitMessage, toTasks, type ColumnKey, type Task } from "./parse";
+import { addCommitMessage, commitMessage, deleteCommitMessage, findWritableNames, groupByColumn, newTask, readRawStatus, readStatus, renameCommitMessage, toTasks, type ColumnKey, type Task } from "./parse";
 import { attachPullToRefresh, type PullIndicator } from "./pull-to-refresh";
 import { createSaveQueue } from "./save-queue";
 import { normalizeFolder } from "./settings";
 import { isWorkspaceComplete, loadWorkspaces, saveWorkspaces, type Workspace } from "./workspaces";
 import { fetchFolderEntries, updateFile, renameFile, deleteFile } from "./storage";
+import { editTaskMarkdown } from "./task-dates";
+import { createTaskDetail } from "./task-detail";
 import { isSameName, validateRename, validateTitle } from "./task-title";
 
 const ERROR_MESSAGES: Record<FetchErrorKind, string> = {
@@ -72,10 +76,24 @@ interface DeleteJob {
   task: Task;
 }
 
-type SaveJob = MoveJob | AddJob | RenameJob | DeleteJob;
+type EditSaveResult = { task: Task } | { error: string };
+
+interface EditJob {
+  kind: "edit";
+  task: Task;
+  content: string;
+  finish(result: EditSaveResult): void;
+}
+
+type SaveJob = MoveJob | AddJob | RenameJob | DeleteJob | EditJob;
 
 interface MainScreen {
   content: HTMLElement;
+  detail: ReturnType<typeof createTaskDetail>;
+  gantt: ReturnType<typeof createGantt>;
+  boardButton: HTMLButtonElement;
+  ganttButton: HTMLButtonElement;
+  mode: "board" | "gantt";
   refreshing: HTMLElement;
   notice: HTMLElement;
   noticeMessage: HTMLElement;
@@ -101,6 +119,7 @@ const pending = new Map<string, ColumnKey>();
 const pendingAdds = new Map<string, Task & { text: string }>();
 const pendingRenames = new Map<string, Task & { text: string }>();
 const pendingDeletes = new Set<string>();
+const pendingEdits = new Set<string>();
 let needsRender = false;
 let noticeTimer: number | null = null;
 
@@ -114,6 +133,8 @@ const saveQueue = createSaveQueue<SaveJob>((job) => {
       return saveRename(job);
     case "delete":
       return saveDelete(job);
+    case "edit":
+      return saveEdit(job);
   }
 });
 
@@ -173,7 +194,12 @@ async function refresh(): Promise<void> {
     if (requestId !== latestRequestId || isAbortError(error)) return;
 
     console.error("[numa-pocket] 取得に失敗しました", error);
-    showError(screen, error);
+    if (screen.detail.selectedName() !== null) {
+      const kind = error instanceof FetchError ? error.kind : "unknown";
+      notify(ERROR_MESSAGES[kind], error instanceof FetchError ? error.detail : String(error));
+    } else {
+      showError(screen, error);
+    }
   } finally {
     if (requestId === latestRequestId) {
       inFlight = null;
@@ -191,6 +217,7 @@ function cancelInFlight(): number {
 }
 
 function showMain(): void {
+  mainScreen?.gantt.destroy();
   app.style.setProperty("--desktop-column-width", `${columnWidth}px`);
 
   const header = element("header", "header");
@@ -202,7 +229,12 @@ function showMain(): void {
 
   const titleGroup = element("div", "title-group workspace-title-group");
   titleGroup.append(element("span", "app-name", "numa-pocket"), element("h1", "title", settings?.label ?? "タスク"), refreshing);
-  header.append(titleGroup, settingsButton);
+  const boardButton = element("button", "view-button", "ボード");
+  const ganttButton = element("button", "view-button", "ガント");
+  const views = element("nav", "view-switch");
+  views.setAttribute("aria-label", "タスクの表示");
+  views.append(boardButton, ganttButton);
+  header.append(titleGroup, views, settingsButton);
 
   const workspaceRail = element("nav", "workspace-rail");
   workspaceRail.setAttribute("aria-label", "ワークスペース");
@@ -226,6 +258,8 @@ function showMain(): void {
         notify("保存が終わってからワークスペースを切り替えてください", "");
         return;
       }
+
+      if (!mainScreen?.detail.requestClose(false)) return;
 
       const next = { ...workspaceSettings, activeId: workspace.id };
       try {
@@ -260,14 +294,34 @@ function showMain(): void {
   const noticeDetail = element("p", "notice-detail");
   notice.append(noticeMessage, noticeDetail);
 
+  const gantt = createGantt(openTask);
+
+  const detail = createTaskDetail({
+    onSave: editTask,
+    onRename: (task, title) => renameTask(task.name, title),
+    onDelete: (task) => deleteTask(task.name),
+    onClose: (name) => {
+      const openers = content.querySelectorAll<HTMLButtonElement>(".card-open, .gantt-title");
+      const opener = [...openers].find((button) => button.getClientRects().length > 0 &&
+        (button.dataset.openTask ?? button.parentElement?.dataset.name) === name);
+      (opener ?? (screen.mode === "board" ? boardButton : ganttButton)).focus({ preventScroll: true });
+    },
+  });
+
+  const area = element("div", "task-area");
+  area.append(content, detail.element);
   const panel = element("div", "main-panel");
-  panel.append(header, pull, notice, content);
+  panel.append(header, pull, notice, area);
   const shell = element("div", "workspace-shell");
   shell.append(workspaceRail, panel);
   app.replaceChildren(shell);
   workspaceRail.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  mainScreen = { content, refreshing, notice, noticeMessage, noticeDetail };
+  const screen: MainScreen = { content, detail, gantt, boardButton, ganttButton, mode: "board", refreshing, notice, noticeMessage, noticeDetail };
+  mainScreen = screen;
   resetBoard();
+  updateViewVisibility(screen);
+  boardButton.addEventListener("click", () => showView(screen, "board"));
+  ganttButton.addEventListener("click", () => showView(screen, "gantt"));
 
   attachPullToRefresh(content, pullIndicator(pull, pullLabel), scrollerOf, () => void refresh(), () => drag?.isActive() ?? false);
 }
@@ -285,15 +339,25 @@ function renderTasks(screen: MainScreen): void {
 
   const view = board ?? mountBoard(screen);
   const columns = groupByColumn(visibleTasks(), (task) => pending.get(task.name) ?? task.column);
-  view.update(columns, savingNames());
+  const saving = savingNames();
+  view.update(columns, saving);
+  if (screen.mode === "gantt") {
+    screen.gantt.update(columns, saving);
+  }
+
+  const selected = screen.detail.selectedName();
+  if (selected !== null) {
+    screen.detail.update(tasks.find((task) => task.name === selected) ?? null, isSaving(selected));
+  }
 }
 
 function mountBoard(screen: MainScreen): BoardView {
-  const view = createBoard({ onAdd: addTask, editTargetOf, onRename: renameTask, onDelete: deleteTask });
-  screen.content.replaceChildren(view.element);
+  const view = createBoard({ onAdd: addTask, onOpen: openTask });
+  screen.content.replaceChildren(view.element, screen.gantt.element);
   view.showColumn(window.matchMedia("(min-width: 768px)").matches ? "idea" : "today");
 
   board = view;
+  updateViewVisibility(screen);
   drag = attachDrag(view.element, {
     canLift: (card) => canLift(card.dataset.name ?? ""),
     onDrop: (card, to) => moveTask(screen, card.dataset.name ?? "", to),
@@ -306,6 +370,28 @@ function mountBoard(screen: MainScreen): BoardView {
   }, dragTuning);
 
   return view;
+}
+
+function showView(screen: MainScreen, mode: MainScreen["mode"]): void {
+  if (screen.mode === mode || board === null) return;
+
+  drag?.cancel();
+  screen.mode = mode;
+  updateViewVisibility(screen);
+  if (mode === "gantt") {
+    renderTasks(screen);
+  }
+}
+
+function updateViewVisibility(screen: MainScreen): void {
+  const showingBoard = screen.mode === "board";
+  screen.boardButton.disabled = screen.ganttButton.disabled = board === null;
+  screen.boardButton.setAttribute("aria-pressed", String(showingBoard));
+  screen.ganttButton.setAttribute("aria-pressed", String(!showingBoard));
+  screen.gantt.element.hidden = showingBoard;
+  if (board !== null) {
+    board.element.hidden = !showingBoard;
+  }
 }
 
 // 名前を変えている途中のタスクは元の位置に新しい名前で、保存中の追加は一番下に出し、削除している途中のタスクは出さない。
@@ -339,7 +425,7 @@ function visibleTasks(): Task[] {
 
 function savingNames(): Set<string> {
   const renamedNames = [...pendingRenames.values()].map((task) => task.name);
-  return new Set([...pending.keys(), ...pendingAdds.keys(), ...renamedNames]);
+  return new Set([...pending.keys(), ...pendingAdds.keys(), ...pendingEdits, ...renamedNames]);
 }
 
 function isSaving(name: string): boolean {
@@ -349,6 +435,8 @@ function isSaving(name: string): boolean {
 // 保存中のカードと、本文をそのまま書き戻せないカード（findWritableNames を参照）は持ち上げない。
 function canLift(name: string): boolean {
   if (isSaving(name)) return false;
+  const detail = mainScreen?.detail;
+  if (detail?.selectedName() === name && detail.hasDraft()) return false;
 
   const task = tasks?.find((candidate) => candidate.name === name);
   if (task === undefined) return false;
@@ -363,7 +451,7 @@ function canLift(name: string): boolean {
 
 function moveTask(screen: MainScreen, name: string, to: ColumnKey): void {
   const task = tasks?.find((candidate) => candidate.name === name);
-  if (task === undefined || task.text === null || !task.writable) return;
+  if (task === undefined || task.text === null || !canLift(name)) return;
 
   pending.set(name, to);
   renderTasks(screen);
@@ -371,13 +459,17 @@ function moveTask(screen: MainScreen, name: string, to: ColumnKey): void {
   saveQueue.push({ kind: "move", task: { ...task, text: task.text }, to });
 }
 
-function addTask(column: ColumnKey, rawTitle: string): SubmitResult {
+function addTask(column: ColumnKey, rawTitle: string, start: string, due: string): SubmitResult {
   if (settings === null || tasks === null) return { done: false, reason: "ボードを取得してから追加してください" };
 
   const check = validateTitle(rawTitle, visibleTasks().map((task) => task.name));
   if (!check.ok) return { done: false, reason: check.reason };
 
   const task = newTask(settings.folder, check.title, column);
+  const draft = editTaskMarkdown(task.text, "", start, due);
+  if ("error" in draft) return { done: false, reason: draft.error };
+
+  task.text = draft.content;
   pendingAdds.set(task.name, task);
   rerender();
 
@@ -385,14 +477,27 @@ function addTask(column: ColumnKey, rawTitle: string): SubmitResult {
   return { done: true, reason: null };
 }
 
-// 保存中のカードは編集欄を開かない。本文を書き戻せないカードは開くが、保存・削除はできない。
-function editTargetOf(name: string): EditTarget | null {
-  if (isSaving(name)) return null;
+function openTask(name: string): void {
+  if (isSaving(name)) return;
 
   const task = tasks?.find((candidate) => candidate.name === name);
-  if (task === undefined) return null;
+  if (task !== undefined) {
+    mainScreen?.detail.open(task);
+  }
+}
 
-  return { title: task.title, writable: isWritable(task) };
+function editTask(task: Task, content: string): Promise<EditSaveResult> {
+  const current = tasks?.find((candidate) => candidate.name === task.name);
+  if (current === undefined || current.sha !== task.sha || !isWritable(current) || isSaving(task.name)) {
+    return Promise.resolve({ error: "このタスクは今は変更できません" });
+  }
+
+  if (current.text === content) return Promise.resolve({ task: current });
+
+  pendingEdits.add(task.name);
+  rerender();
+
+  return new Promise((finish) => saveQueue.push({ kind: "edit", task, content, finish }));
 }
 
 function isWritable(task: Task): task is Task & { text: string } {
@@ -426,6 +531,36 @@ function deleteTask(name: string): void {
   rerender();
 
   saveQueue.push({ kind: "delete", task });
+}
+
+async function saveEdit(job: EditJob): Promise<void> {
+  const { task, content, finish } = job;
+
+  try {
+    if (settings === null) throw new SaveError("unknown", "設定がありません");
+
+    const { sha } = await updateFile(settings, { path: task.path, content, sha: task.sha, message: `numa-pocket: ${task.title} を編集` });
+    const saved: Task = { ...task, text: content, sha, rawStatus: readRawStatus(content), column: readStatus(content) };
+    pendingEdits.delete(task.name);
+    tasks = replaceOrAppend(tasks, saved);
+    finish({ task: saved });
+    rerender();
+
+    if (inFlight !== null) {
+      void refresh();
+    }
+  } catch (error) {
+    pendingEdits.delete(task.name);
+    const kind = error instanceof SaveError ? error.kind : "unknown";
+    const message = kind === "conflict" ? "ファイルが変更されていたため保存できませんでした。入力内容は残っています。" : saveErrorMessage(kind);
+    finish({ error: message });
+    console.error(`[numa-pocket] ${task.name} の本文を保存できませんでした`, error);
+    rerender();
+
+    if (kind === "conflict" || kind === "unknownResult") {
+      void refresh();
+    }
+  }
 }
 
 async function saveMove(job: MoveJob): Promise<void> {
@@ -610,6 +745,8 @@ function resetBoard(): void {
 
 function showError(screen: MainScreen, error: unknown): void {
   resetBoard();
+  screen.mode = "board";
+  updateViewVisibility(screen);
 
   const kind: FetchErrorKind = error instanceof FetchError ? error.kind : "unknown";
   const detail = error instanceof FetchError ? error.detail : String(error);
@@ -637,7 +774,7 @@ function saveErrorMessage(kind: SaveErrorKind): string {
 }
 
 function hasPendingSaves(): boolean {
-  return pending.size + pendingAdds.size + pendingRenames.size + pendingDeletes.size > 0;
+  return pending.size + pendingAdds.size + pendingRenames.size + pendingDeletes.size + pendingEdits.size > 0;
 }
 
 function showSettings(): void {
@@ -646,7 +783,10 @@ function showSettings(): void {
     return;
   }
 
+  if (mainScreen !== null && !mainScreen.detail.requestClose(false)) return;
+
   cancelInFlight();
+  mainScreen?.gantt.destroy();
   mainScreen = null;
   resetBoard();
 
@@ -829,12 +969,12 @@ function tuningInputsValues(inputs: Record<keyof DragTuning, HTMLInputElement>):
   };
 }
 
-// ボード上ではタッチした列のカード一覧、それ以外（取得中・エラー）ではメイン領域が縦スクロールする要素。
+// 引っ張って更新の判定には、タッチした場所で実際に縦スクロールする要素を使う。
 function scrollerOf(touchTarget: EventTarget | null): HTMLElement | null {
   if (!(touchTarget instanceof Element)) return null;
 
   const cards = touchTarget.closest(".column")?.querySelector<HTMLElement>(".cards");
-  return cards ?? touchTarget.closest<HTMLElement>(".content");
+  return cards ?? touchTarget.closest<HTMLElement>(".gantt-scroll") ?? touchTarget.closest<HTMLElement>(".content");
 }
 
 function pullIndicator(container: HTMLElement, label: HTMLElement): PullIndicator {
@@ -864,14 +1004,4 @@ function input(name: string, type: string, value: string): HTMLInputElement {
   control.autocapitalize = "off";
   control.spellcheck = false;
   return control;
-}
-
-function element<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  node.className = className;
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-
-  return node;
 }

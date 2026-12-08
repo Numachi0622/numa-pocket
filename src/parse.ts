@@ -1,5 +1,5 @@
 import { gitBlobSha } from "./blob-sha";
-import { findFrontmatterEnd, STATUS_LINE } from "./frontmatter";
+import { readTaskProperty, withTaskProperty } from "./frontmatter";
 import type { FolderEntry } from "./github";
 
 /**
@@ -99,9 +99,9 @@ export function commitMessage(task: Pick<Task, "title" | "rawStatus">, to: Colum
 }
 
 /**
- * 新しく追加するタスク。中身は `status` だけの frontmatter（改行は LF）。sha は作成後に GitHub から返るまで空で、それまでは書き戻せない扱いにする。
+ * 新しく追加するタスク。frontmatter に列と作成日時を記録する。sha は作成後に GitHub から返るまで空で、それまでは書き戻せない扱いにする。
  */
-export function newTask(folder: string, title: string, column: ColumnKey): Task & { text: string } {
+export function newTask(folder: string, title: string, column: ColumnKey, created = new Date()): Task & { text: string } {
   const name = `${title}${MARKDOWN_EXTENSION}`;
 
   return {
@@ -109,7 +109,7 @@ export function newTask(folder: string, title: string, column: ColumnKey): Task 
     title,
     path: `${folder}/${name}`,
     sha: "",
-    text: `---\nstatus: ${column}\n---\n`,
+    text: withTaskProperty(`---\nstatus: ${column}\n---\n`, "created", created.toISOString()),
     writable: false,
     column,
     rawStatus: column,
@@ -161,31 +161,7 @@ export function readStatus(text: string): ColumnKey {
  * 本文の frontmatter にあるトップレベルの `status` の値を、引用符と行末コメントを除いて返す。frontmatter や `status` が無ければ null。
  */
 export function readRawStatus(text: string): string | null {
-  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const closingIndex = findFrontmatterEnd(lines);
-  if (closingIndex === null) return null;
-
-  for (const line of lines.slice(1, closingIndex)) {
-    const match = STATUS_LINE.exec(line);
-    if (match === null) continue;
-
-    return readScalar(match[1]);
-  }
-
-  return null;
-}
-
-// YAML のスカラー値のうち、status で使う範囲（引用符付き・行末コメント付き）だけを読む。
-function readScalar(raw: string): string {
-  const value = raw.trim();
-
-  const quote = value[0];
-  if (quote === '"' || quote === "'") {
-    const closing = value.indexOf(quote, 1);
-    return closing < 0 ? value : value.slice(1, closing);
-  }
-
-  return value.replace(/(^|\s)#.*$/, "").trim();
+  return readTaskProperty(text, "status");
 }
 
 function toColumnKey(value: string | null): ColumnKey {

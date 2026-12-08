@@ -200,15 +200,15 @@ describe("commitMessage", () => {
 });
 
 describe("newTask", () => {
-  it("status だけの frontmatter を持つ、まだ書き戻せないタスクを作る", () => {
-    const task = newTask("Task/Data", "牛乳を買う", "today");
+  it("status と作成日時を記録し、保存前は書き戻せない", () => {
+    const task = newTask("Task/Data", "牛乳を買う", "today", new Date("2026-12-08T15:00:00+09:00"));
 
     expect(task).toEqual({
       name: "牛乳を買う.md",
       title: "牛乳を買う",
       path: "Task/Data/牛乳を買う.md",
       sha: "",
-      text: "---\nstatus: today\n---\n",
+      text: "---\nstatus: today\ncreated: 2026-12-08T06:00:00.000Z\n---\n",
       writable: false,
       column: "today",
       rawStatus: "today",
@@ -216,9 +216,9 @@ describe("newTask", () => {
     expect(readStatus(task.text)).toBe("today");
   });
 
-  it("中身は実際の vault のタスクファイルと同じ形（git hash-object と一致）", async () => {
-    // `printf -- '---\nstatus: idea\n---\n' | git hash-object --stdin`
-    expect(await gitBlobSha(newTask("Task/Data", "a", "idea").text)).toBe("ae3695de8ff5f9a6a264e5986c3422de54c97c44");
+  it("作成日時を含む本文のハッシュが git hash-object と一致する", async () => {
+    // `printf -- '---\nstatus: idea\ncreated: 2026-12-08T06:00:00.000Z\n---\n' | git hash-object --stdin`
+    expect(await gitBlobSha(newTask("Task/Data", "a", "idea", new Date("2026-12-08T06:00:00Z")).text)).toBe("e288b4c3e1389dc8b77a8740f66dc1a87ca96d55");
   });
 });
 
